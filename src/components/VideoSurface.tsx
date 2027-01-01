@@ -4,6 +4,14 @@ import { isLocalMedia, platform, playlist } from "../api";
 import { mediaResource, observeHls, usePlayerDiagnostics } from "../playbackDiagnostics";
 import { usePlaybackActivity } from "../usePlaybackActivity";
 
+export type QualityLevel = {
+  index: number;
+  width: number;
+  height: number;
+  bitrate: number;
+  label: string;
+};
+
 export type VideoHandle = {
   el: () => HTMLVideoElement | null;
   play: () => void;
@@ -14,6 +22,7 @@ export type VideoHandle = {
   rate: (r: number) => void;
   mute: (m: boolean) => void;
   volume: (v: number) => void;
+  setLevel: (level: number) => void;
   reload: () => void;
 };
 
@@ -37,6 +46,7 @@ type Props = {
   onTime?: (t: number) => void;
   onDuration?: (d: number) => void;
   onSize?: (w: number, h: number) => void;
+  onLevels?: (levels: QualityLevel[], current: number) => void;
   onPlaying?: () => void;
   onPause?: () => void;
   onWaiting?: () => void;
@@ -51,11 +61,13 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   { src, poster, autoPlay = true, active = true, diagnosticContext = {}, muted = false, loop = false, fit = "contain",
     scale = 1, panX = 0, panY = 0, isGesturing = false,
     volume = 1, rate = 1,
-    onTime, onDuration, onSize, onPlaying, onPause, onWaiting, onEnded, onError, onClick, className = "" },
+    onTime, onDuration, onSize, onLevels, onPlaying, onPause, onWaiting, onEnded, onError, onClick, className = "" },
   ref,
 ) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const onLevelsRef = useRef(onLevels);
+  onLevelsRef.current = onLevels;
   const recoverCountRef = useRef(0);
   const recoverTimerRef = useRef<number | null>(null);
   const lastSizeRef = useRef({ w: 0, h: 0 });
@@ -132,6 +144,12 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     rate: (r: number) => { const v = videoRef.current; if (v) v.playbackRate = r; },
     mute: (m: boolean) => { const v = videoRef.current; if (v) v.muted = m; },
     volume: (vol: number) => { const v = videoRef.current; if (v) v.volume = vol; },
+    setLevel: (level: number) => {
+      const hls = hlsRef.current;
+      if (!hls) return;
+      hls.currentLevel = level;
+      hls.nextLevel = level;
+    },
     reload: () => {
       const v = videoRef.current;
       if (!v) return;
@@ -212,9 +230,21 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       observeHls(hls, trace);
       hls.loadSource(url);
       hls.attachMedia(video);
+      const emitLevels = () => {
+        const list: QualityLevel[] = (hls.levels || []).map((l, idx) => {
+          const short = Math.min(l.width || 0, l.height || 0) || l.height || 0;
+          const label = short >= 2000 ? "4K" : short > 0 ? `${short}P` : `${Math.round((l.bitrate || 0) / 1000)}k`;
+          return { index: idx, width: l.width || 0, height: l.height || 0, bitrate: l.bitrate || 0, label };
+        });
+        onLevelsRef.current?.(list, hls.autoLevelEnabled ? -1 : hls.currentLevel);
+      };
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        emitLevels();
         if (activity.isActive()) hls.startLoad();
         if (autoPlay) activity.play("manifest_autoplay", true);
+      });
+      hls.on(Hls.Events.LEVEL_SWITCHED, () => {
+        emitLevels();
       });
       hls.on(Hls.Events.FRAG_BUFFERED, () => {
         recoverCountRef.current = 0;
@@ -286,6 +316,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         recoverTimerRef.current = null;
       }
       if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
+      onLevelsRef.current?.([], -1);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src]);

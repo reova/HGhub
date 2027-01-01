@@ -4,15 +4,27 @@ import { api, cover, fmt, fmtTime, isMobile } from "../api";
 import type { Detail, Episode, Post, VideoCard } from "../types";
 import { useStore } from "../store";
 import { Avatar, Img, Sheet } from "./ui";
-import VideoSurface, { type VideoHandle } from "./VideoSurface";
+import VideoSurface, { type QualityLevel, type VideoHandle } from "./VideoSurface";
 import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
 import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
 import {
-  IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
+  IBack, IBoltF, ICheck, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
 } from "../icons";
+
+type StreamPair = { main: string; hevc?: string };
+type StreamPref = "main" | "hevc";
+
+function formatResLabel(w: number, h: number): string {
+  const short = Math.min(w || 0, h || 0);
+  if (short >= 2000) return "4K";
+  if (short >= 1000) return "1080P";
+  if (short >= 700) return "720P";
+  if (short >= 460) return "480P";
+  return short > 0 ? `${short}P` : "";
+}
 
 type Props = {
   videoIds: number[];
@@ -39,7 +51,14 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const [index, setIndex] = useState(startIndex);
   const [epMap, setEpMap] = useState<Record<number, number>>(() => (startEp ? { [videoIds[startIndex]]: startEp } : {}));
   const [details, setDetails] = useState<Record<number, Detail>>({});
-  const [playUrls, setPlayUrls] = useState<Record<string, string>>({});
+  const [playStreams, setPlayStreams] = useState<Record<string, StreamPair>>({});
+  const [streamPref, setStreamPref] = useState<StreamPref>(() => {
+    try { return localStorage.getItem("hghub_stream_pref") === "hevc" ? "hevc" : "main"; } catch { return "main"; }
+  });
+  const [hevcFailed, setHevcFailed] = useState<Record<string, boolean>>({});
+  const [hlsLevels, setHlsLevels] = useState<QualityLevel[]>([]);
+  const [hlsLevel, setHlsLevel] = useState(-1);
+  const [fsQualityOpen, setFsQualityOpen] = useState(false);
   const [cards] = useState<Record<number, VideoCard>>({});
   const [posts, setPosts] = useState<Record<number, Post>>({});
 
@@ -54,7 +73,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const [err, setErr] = useState("");
   /* 取播放地址失败后手动重试：递增即重新触发拉取 */
   const [playTry, setPlayTry] = useState(0);
-  const [panel, setPanel] = useState<"episodes" | "comments" | "article" | "detail" | null>(null);
+  const [panel, setPanel] = useState<"episodes" | "comments" | "article" | "detail" | "quality" | null>(null);
   const [descOpen, setDescOpen] = useState(false);
   /* 续播：拿到时长后再 seek 一次（只对进入时那一条生效） */
   const resumeRef = useRef<{ key: string; t: number } | null>(
@@ -128,7 +147,82 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const detail = details[curId];
   const curEp = epMap[curId] || 1;
   const playKey = `${curId}:${curEp}`;
-  const playUrl = playUrls[playKey] || "";
+  const curStreams = playStreams[playKey];
+  const activeStream: StreamPref = streamPref === "hevc" && !!curStreams?.hevc && !hevcFailed[playKey] ? "hevc" : "main";
+  const playUrl = activeStream === "hevc" ? (curStreams?.hevc || curStreams?.main || "") : (curStreams?.main || "");
+  const resLabel = formatResLabel(vsize.w, vsize.h);
+  const qualityOptions = useMemo(() => {
+    const opts: { id: string; label: string; desc?: string; active: boolean }[] = [];
+    if (curStreams?.hevc) {
+      opts.push({
+        id: "stream:hevc",
+        label: "HEVC 超清",
+        desc: "H.265 · 高清晰度更省流",
+        active: activeStream === "hevc" && hlsLevel === -1,
+      });
+      opts.push({
+        id: "stream:main",
+        label: "H.264 标准",
+        desc: "通用兼容线路",
+        active: activeStream === "main" && hlsLevel === -1,
+      });
+    }
+    if (hlsLevels.length > 1) {
+      opts.push({ id: "level:-1", label: "自动", desc: "按当前网速自适应", active: hlsLevel === -1 });
+      [...hlsLevels]
+        .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate))
+        .forEach((lv) => {
+          opts.push({
+            id: `level:${lv.index}`,
+            label: lv.label,
+            desc: lv.bitrate ? `${Math.round(lv.bitrate / 1000)} kbps` : `${lv.width}×${lv.height}`,
+            active: hlsLevel === lv.index,
+          });
+        });
+    }
+    return opts;
+  }, [curStreams?.hevc, activeStream, hlsLevels, hlsLevel]);
+
+  const qualityLabel = useMemo(() => {
+    if (hlsLevel >= 0) {
+      const lv = hlsLevels.find((x) => x.index === hlsLevel);
+      if (lv) return lv.label;
+    }
+    if (activeStream === "hevc") return resLabel ? `HEVC ${resLabel}` : "HEVC";
+    if (resLabel) return curStreams?.hevc ? `H.264 ${resLabel}` : resLabel;
+    return curStreams?.hevc ? "H.264" : "画质";
+  }, [hlsLevel, hlsLevels, activeStream, resLabel, curStreams?.hevc]);
+
+  const selectQuality = useCallback((id: string) => {
+    if (id === "stream:hevc" || id === "stream:main") {
+      const nextPref: StreamPref = id === "stream:hevc" ? "hevc" : "main";
+      if (nextPref === "hevc" && !curStreams?.hevc) {
+        toast("当前剧集暂无 HEVC 流", "info");
+        return;
+      }
+      if (liveRef.current.t > 1) {
+        resumeRef.current = { key: playKey, t: liveRef.current.t };
+      }
+      if (nextPref === "hevc") {
+        setHevcFailed((m) => (m[playKey] ? { ...m, [playKey]: false } : m));
+      }
+      setHlsLevel(-1);
+      setStreamPref(nextPref);
+      try { localStorage.setItem("hghub_stream_pref", nextPref); } catch { /* ignore */ }
+      setPanel((p) => (p === "quality" ? null : p));
+      setFsQualityOpen(false);
+      toast(nextPref === "hevc" ? "已切换至 HEVC 超清" : "已切换至 H.264 标准", "ok");
+    } else if (id.startsWith("level:")) {
+      const lv = Number(id.slice(6));
+      if (!Number.isFinite(lv)) return;
+      videoRef.current?.setLevel(lv);
+      setHlsLevel(lv);
+      setPanel((p) => (p === "quality" ? null : p));
+      setFsQualityOpen(false);
+      const picked = hlsLevels.find((x) => x.index === lv);
+      toast(lv === -1 ? "画质已切换至自动" : `画质已切换至 ${picked?.label || lv}`, "ok");
+    }
+  }, [curStreams?.hevc, playKey, hlsLevels, toast]);
   useEffect(() => { videoRef.current?.trace("page.active", { active, view: mode, video_id: curId, episode: curEp }); }, [active, mode, curId, curEp]);
   const episodes = detail?.episodes || [];
   const post = posts[curId];
@@ -363,13 +457,15 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   /* 拉播放地址 */
   useEffect(() => {
     if (!curId) return;
-    if (playUrls[playKey]) return;
+    if (playStreams[playKey]) return;
     let alive = true;
     api.play(curId, curEp)
       .then((info) => {
         if (!alive) return;
-        if (!info?.video_url) throw new Error("暂无播放地址");
-        setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
+        const main = info?.video_url || info?.streams?.main || "";
+        const hevc = info?.video_url_hevc || info?.streams?.hevc || "";
+        if (!main && !hevc) throw new Error("暂无播放地址");
+        setPlayStreams((m) => ({ ...m, [playKey]: { main: main || hevc, hevc: hevc && hevc !== main ? hevc : undefined } }));
         addHistory(curId, curEp);
       })
       .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
@@ -381,6 +477,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   useEffect(() => {
     setTime(0); setDuration(0); setBuffered(0); setErr(""); setWaiting(true); setPaused(false); setDescOpen(false);
     setVsize({ w: 0, h: 0 });
+    setHlsLevels([]);
+    setHlsLevel(-1);
+    setFsQualityOpen(false);
     setPortraitFit("contain");
     setZoom({ scale: 1, x: 0, y: 0, gesturing: false });
   }, [playKey]);
@@ -833,11 +932,22 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       onTime={onTimeTick}
                       onDuration={onDurationTick}
                       onSize={(w, h) => setVsize({ w, h })}
+                      onLevels={(levels, current) => { setHlsLevels(levels); setHlsLevel(current); }}
                       onPlaying={() => { setPaused(false); setWaiting(false); setErr(""); }}
                       onPause={() => setPaused(true)}
                       onWaiting={() => setWaiting(true)}
                       onEnded={() => { const next = episodes.find((e) => e.ep_num === curEp + 1); if (next) pickEp(next.ep_num); }}
-                      onError={(m) => setErr(m)}
+                      onError={(m) => {
+                        if (activeStream === "hevc" && curStreams?.main && curStreams.main !== curStreams.hevc) {
+                          if (liveRef.current.t > 1) resumeRef.current = { key: playKey, t: liveRef.current.t };
+                          setHevcFailed((prev) => ({ ...prev, [playKey]: true }));
+                          setErr("");
+                          setWaiting(true);
+                          toast("HEVC 流不兼容，已自动切回 H.264", "info");
+                          return;
+                        }
+                        setErr(m);
+                      }}
                     />
                   </div>
 
@@ -942,6 +1052,27 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                           {paused ? <IPlayF size={18} /> : <IPauseF size={17} />}
                         </button>
                         <span className="shrink-0 text-[11.5px] font-semibold hg-ink-2 tabular-nums">{fmtTime(time)}</span>
+                        {qualityOptions.length > 0 && (
+                          <div className="relative ml-auto shrink-0">
+                            <button
+                              onClick={() => setFsQualityOpen((v) => !v)}
+                              className={`flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-bold pressable ${activeStream === "hevc" || hlsLevel >= 0 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
+                              {qualityLabel}
+                            </button>
+                            {fsQualityOpen && (
+                              <div className="absolute right-0 bottom-10 min-w-[140px] rounded-xl p-1.5 backdrop-blur-md elev-3 flex flex-col gap-0.5"
+                                style={{ background: "rgba(18,22,30,.92)", border: "1px solid rgba(255,255,255,.12)" }}>
+                                {qualityOptions.map((opt) => (
+                                  <button key={opt.id} onClick={() => selectQuality(opt.id)}
+                                    className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[12px] font-semibold text-left pressable ${opt.active ? "text-primary bg-white/10" : "text-white/90"}`}>
+                                    <span>{opt.label}</span>
+                                    {opt.active && <ICheck size={13} />}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
                         <button
                           onClick={() => {
                             if (speedLock) { setSpeedLock(false); return; }
@@ -949,7 +1080,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                             const idx = seq.indexOf(rate);
                             setRate(seq[(idx + 1) % seq.length]);
                           }}
-                          className={`ml-auto shrink-0 flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-bold pressable ${effRate !== 1 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
+                          className={`${qualityOptions.length > 0 ? "" : "ml-auto "}shrink-0 flex items-center gap-1 px-2.5 h-8 rounded-full text-[12px] font-bold pressable ${effRate !== 1 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
                           <IBoltF size={12} />{effRate}x
                         </button>
                         <span className="shrink-0 text-[11.5px] hg-ink-4 tabular-nums">{fmtTime(duration)}</span>
@@ -1160,10 +1291,18 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     style={{ background: "linear-gradient(0deg, rgba(0,0,0,.82) 0%, rgba(0,0,0,.42) 45%, transparent 100%)" }} />
                   <p className="relative px-4 pb-2 text-[14px] font-semibold leading-snug hg-ink hg-ov-shadow clamp-2">{meta.title}</p>
                   <div className="relative pt-1.5 pb-2">
-                    <button onClick={() => setPanel("detail")}
-                      className="px-4 flex items-center gap-0.5 text-[10.5px] font-medium hg-ink hg-ov-shadow pressable">
-                      详情 · 第 {curEp} 集<IChevR size={11} />
-                    </button>
+                    <div className="px-4 flex items-center justify-between gap-2">
+                      <button onClick={() => setPanel("detail")}
+                        className="flex items-center gap-0.5 text-[10.5px] font-medium hg-ink hg-ov-shadow pressable">
+                        详情 · 第 {curEp} 集<IChevR size={11} />
+                      </button>
+                      {isActive && qualityOptions.length > 0 && (
+                        <button onClick={() => setPanel("quality")} aria-label="切换清晰度"
+                          className={`px-2.5 h-6 rounded-full text-[10.5px] font-semibold pressable ${activeStream === "hevc" || hlsLevel >= 0 ? "bg-primary text-on-primary" : "hg-chip hg-ink-2"}`}>
+                          {qualityLabel}
+                        </button>
+                      )}
+                    </div>
                     {isActive && (
                       <div className="mx-4 mt-1.5 relative" style={{ height: 22, touchAction: "none" }}
                         onPointerDown={onBarDown} onPointerMove={onBarMove} onPointerUp={onBarUp} onPointerCancel={onBarUp}>
@@ -1207,6 +1346,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           onLock={lockControls}
           onTheater={() => setTheater((v) => !v)}
           onFullscreen={toggleFull}
+          qualityLabel={qualityLabel}
+          qualityOptions={qualityOptions}
+          onQuality={selectQuality}
           onNext={() => {
             const nx = episodes.find((e) => e.ep_num === curEp + 1);
             if (nx) pickEp(nx.ep_num);
@@ -1239,6 +1381,36 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           <Sheet open={panel === "article"} onClose={() => setPanel(null)}>
             <div className="flex flex-col" style={{ height: "78vh" }}>
               <ArticlePanel title={meta.title} html={articleHtml} cover={meta.cover} hot={post?.hot} onClose={() => setPanel(null)} />
+            </div>
+          </Sheet>
+
+          {/* 画质 / 分辨率切换：移动端底部弹层 */}
+          <Sheet open={panel === "quality"} onClose={() => setPanel(null)}>
+            <div className="px-4 pb-6">
+              <div className="flex items-center justify-between pb-3">
+                <div>
+                  <div className="text-[15px] font-bold text-on">清晰度 / 画质</div>
+                  {vsize.w > 0 && vsize.h > 0 && (
+                    <div className="text-[11px] text-mut mt-0.5">当前实际分辨率：{vsize.w} × {vsize.h}{resLabel ? ` (${resLabel})` : ""}</div>
+                  )}
+                </div>
+                <button onClick={() => setPanel(null)} aria-label="关闭"
+                  className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-mut pressable">
+                  <IClose size={14} />
+                </button>
+              </div>
+              <div className="flex flex-col gap-2">
+                {qualityOptions.map((opt) => (
+                  <button key={opt.id} onClick={() => selectQuality(opt.id)}
+                    className={`w-full flex items-center justify-between px-3.5 py-3 rounded-(--r-md) text-left pressable ${opt.active ? "bg-pc text-on-pc" : "bg-s2 text-on"}`}>
+                    <div>
+                      <div className="text-[13.5px] font-semibold">{opt.label}</div>
+                      {opt.desc && <div className={`text-[11px] mt-0.5 ${opt.active ? "opacity-80" : "text-mut"}`}>{opt.desc}</div>}
+                    </div>
+                    {opt.active && <ICheck size={16} />}
+                  </button>
+                ))}
+              </div>
             </div>
           </Sheet>
 

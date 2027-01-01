@@ -29,6 +29,9 @@ type Props = {
   onTheater?: () => void;
   onFullscreen: () => void;
   onNext?: () => void;
+  qualityLabel?: string;
+  qualityOptions?: { id: string; label: string; desc?: string; active: boolean }[];
+  onQuality?: (id: string) => void;
 };
 
 const clock = (s: number) => fmtTime(Math.max(0, s || 0)).padStart(5, "0");
@@ -36,19 +39,21 @@ const clock = (s: number) => fmtTime(Math.max(0, s || 0)).padStart(5, "0");
 export default function PlayerControls({
   paused, time, duration, buffered = 0, rate, muted, volume, theater = false, fullscreen = false,
   visible = true, seekEnabled = true, seekKey, nextDisabled = false, nextTitle = "下一个", onToggle, onSeek, onSeekInteraction, onRate, onMute, onVolume, onPip, onLock, onTheater, onFullscreen, onNext,
+  qualityLabel, qualityOptions, onQuality,
 }: Props) {
   const [speedOpen, setSpeedOpen] = useState(false);
+  const [qualityOpen, setQualityOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
   const seek = useSeekInput({ time, duration, enabled: seekEnabled, resetKey: seekKey, onInteraction: onSeekInteraction,
     onSeek: (target, input) => onSeek(target, `desktop_${input}`) });
   const pct = duration ? Math.min(100, (seek.time / duration) * 100) : 0;
 
   useEffect(() => {
-    if (!speedOpen) return;
-    const outside = (e: PointerEvent) => { if (!boxRef.current?.contains(e.target as Node)) setSpeedOpen(false); };
+    if (!speedOpen && !qualityOpen) return;
+    const outside = (e: PointerEvent) => { if (!boxRef.current?.contains(e.target as Node)) { setSpeedOpen(false); setQualityOpen(false); } };
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
-  }, [speedOpen]);
+  }, [speedOpen, qualityOpen]);
 
   return (
     <div ref={boxRef} className={`desktop-controls ${fullscreen ? "is-fullscreen" : ""} ${visible ? "" : "is-hidden"}`}
@@ -72,9 +77,27 @@ export default function PlayerControls({
         )}
         <span className="player-timecode"><span>{clock(seek.time)}</span><span className="player-time-separator">/</span>{clock(duration)}</span>
         <div className="player-control-spacer" />
+        {qualityOptions && qualityOptions.length > 0 && onQuality && (
+          <div className="player-speed-slot">
+            <button className="player-control player-speed" aria-label="画质" aria-expanded={qualityOpen}
+              data-tooltip="清晰度 / 画质" onClick={() => { setQualityOpen((v) => !v); setSpeedOpen(false); }}>
+              {qualityLabel || "画质"}
+            </button>
+            {qualityOpen && (
+              <div className="player-speed-menu" role="menu">
+                <span className="player-menu-title">清晰度 / 画质</span>
+                {qualityOptions.map((opt) => (
+                  <button key={opt.id} role="menuitemradio" aria-checked={opt.active} onClick={() => { onQuality(opt.id); setQualityOpen(false); }}>
+                    <span>{opt.label}</span>{opt.active && <ICheck size={14} />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div className="player-speed-slot">
           <button className={`player-control player-speed ${rate !== 1 ? "is-on" : ""}`} aria-label="倍速" aria-expanded={speedOpen}
-            data-tooltip="播放速度" onClick={() => setSpeedOpen((v) => !v)}>
+            data-tooltip="播放速度" onClick={() => { setSpeedOpen((v) => !v); setQualityOpen(false); }}>
             {Number.isInteger(rate) ? rate.toFixed(1) : rate}x
           </button>
           {speedOpen && (
