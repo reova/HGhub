@@ -61,6 +61,13 @@ fi
 PACKAGE_DIR=$(mktemp -d)
 mkdir -p "$PACKAGE_DIR/Payload"
 cp -R "$APP" "$PACKAGE_DIR/Payload/"
+PACKAGED_APP="$PACKAGE_DIR/Payload/$(basename "$APP")"
+# Ad-hoc sign so the Mach-O carries a valid LC_CODE_SIGNATURE and _CodeSignature/CodeResources
+# required by resigning/sideloading tools (AltStore, Sideloadly, ESign, Feather, etc.).
+codesign --force --deep --sign - --timestamp=none "$PACKAGED_APP"
+codesign --verify --verbose=2 "$PACKAGED_APP"
+otool -l "$PACKAGED_APP/$EXECUTABLE" > "$ROOT/ios-otool.txt"
+grep -F 'LC_CODE_SIGNATURE' "$ROOT/ios-otool.txt"
 IPA="$ROOT/artifacts/HGhub_${VERSION}_ios.ipa"
 (cd "$PACKAGE_DIR" && zip -qr "$IPA" Payload)
 unzip -tq "$IPA"
